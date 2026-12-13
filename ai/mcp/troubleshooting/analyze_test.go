@@ -845,6 +845,81 @@ func TestProblemsFromTrafficEdges_SeparatesEndpointNamespaces(t *testing.T) {
 	assert.Equal(t, "traffic-latency-east-prod-frontend-reviews~west~ns~payments", latency[0].ID)
 }
 
+func TestProblemsFromTrafficEdges_EvaluatesEveryProtocolBetweenEndpoints(t *testing.T) {
+	edge := func(protocol, health string, responseTimeMs int, mtls *bool) trafficEdgeInput {
+		return trafficEdgeInput{
+			Health:          health,
+			MTLS:            mtls,
+			Protocol:        protocol,
+			ResponseTimeMs:  responseTimeMs,
+			Source:          "productpage",
+			SourceCluster:   "east",
+			SourceNamespace: "bookinfo",
+			Target:          "reviews",
+			TargetCluster:   "east",
+			TargetNamespace: "bookinfo",
+		}
+	}
+
+	t.Run("healthy gRPC edge sorted before failing HTTP edge", func(t *testing.T) {
+		edges := []trafficEdgeInput{
+			edge("grpc", "Healthy", 10, boolPtr(true)),
+			edge("http", "Failure", 240, boolPtr(true)),
+		}
+		traffic, plaintext, _ := problemsFromTrafficEdges("mesh", "east", false, 0, edges, nil)
+		require.Len(t, traffic, 1)
+		assert.Empty(t, plaintext)
+		assert.Equal(t, RuleTrafficEdgeUnhealthy, traffic[0].RuleID)
+		assert.Equal(t, SeverityCritical, traffic[0].Severity)
+		assert.Equal(t, "traffic-edge-bookinfo-productpage-reviews", traffic[0].ID)
+		assert.Equal(t, "HTTP traffic is Failure", traffic[0].Title)
+	})
+
+	t.Run("worst health wins across HTTP and TCP", func(t *testing.T) {
+		edges := []trafficEdgeInput{
+			edge("http", "Degraded", 0, boolPtr(true)),
+			edge("tcp", "Failure", 0, boolPtr(true)),
+			edge("grpc", "Healthy", 0, boolPtr(true)),
+		}
+		traffic, _, _ := problemsFromTrafficEdges("mesh", "east", false, 0, edges, nil)
+		require.Len(t, traffic, 1)
+		assert.Equal(t, SeverityCritical, traffic[0].Severity)
+		assert.Equal(t, "TCP traffic is Failure", traffic[0].Title)
+
+		edges = []trafficEdgeInput{
+			edge("http", "Healthy", 0, boolPtr(true)),
+			edge("tcp", "Degraded", 0, boolPtr(true)),
+		}
+		traffic, _, _ = problemsFromTrafficEdges("mesh", "east", false, 0, edges, nil)
+		require.Len(t, traffic, 1)
+		assert.Equal(t, SeverityWarning, traffic[0].Severity)
+		assert.Equal(t, "TCP traffic is Degraded", traffic[0].Title)
+	})
+
+	t.Run("plaintext on any protocol is reported once", func(t *testing.T) {
+		edges := []trafficEdgeInput{
+			edge("http", "Healthy", 0, boolPtr(true)),
+			edge("tcp", "Healthy", 0, boolPtr(false)),
+			edge("grpc", "Healthy", 0, nil),
+		}
+		traffic, plaintext, _ := problemsFromTrafficEdges("mesh", "east", false, 0, edges, nil)
+		assert.Empty(t, traffic)
+		require.Len(t, plaintext, 1)
+		assert.Equal(t, "sec-plaintext-bookinfo-productpage-reviews", plaintext[0].ID)
+	})
+
+	t.Run("slowest healthy protocol drives the latency check", func(t *testing.T) {
+		edges := []trafficEdgeInput{
+			edge("grpc", "Healthy", 20, boolPtr(true)),
+			edge("http", "Healthy", 1500, boolPtr(true)),
+		}
+		traffic, _, _ := problemsFromTrafficEdges("mesh", "east", false, 1000, edges, nil)
+		require.Len(t, traffic, 1)
+		assert.Equal(t, RuleTrafficHighLatency, traffic[0].RuleID)
+		assert.Contains(t, traffic[0].Impact, "1500 ms")
+	})
+}
+
 func TestProblemsFromTrafficEdges_UsesDestinationWhenSourceClusterIsUnknown(t *testing.T) {
 	edges := []trafficEdgeInput{{
 		Health:          "Failure",

@@ -1643,6 +1643,75 @@ func problemsFromTrafficGraph(scopeLabel string, latencyThresholdMs int, graphRe
 	return problemsFromTrafficEdges(scopeLabel, "", false, latencyThresholdMs, edges, graphResp.Errors)
 }
 
+func knownCluster(cluster string) string {
+	if !graph.IsOK(cluster) {
+		return ""
+	}
+	return cluster
+}
+
+// trafficHealthRank orders edge health from healthy (0) to critical (2), the
+// same way severityForHealth grades the findings.
+func trafficHealthRank(status string) int {
+	switch {
+	case isHealthyStatus(status):
+		return 0
+	case severityForHealth(status) == SeverityWarning:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// mergeTrafficEdgesByEndpoints folds the edges that connect the same two
+// endpoints into one. The graph has one edge per protocol, so a pair that talks
+// both gRPC and HTTP has two edges, and only looking at the first one would let
+// a healthy protocol hide a failing one. The merged edge keeps the worst health
+// together with the protocol and response time of the edge that reported it.
+// When every protocol is healthy it keeps the highest response time instead,
+// for the latency check. It is plaintext if any of the edges is, and has
+// unknown mTLS only if all of them do. Edges without a source or target are
+// dropped, and the order of first appearance is kept.
+func mergeTrafficEdgesByEndpoints(edges []trafficEdgeInput) []trafficEdgeInput {
+	merged := make([]trafficEdgeInput, 0, len(edges))
+	index := make(map[[6]string]int, len(edges))
+	maxResponseTime := make([]int, 0, len(edges))
+	for _, edge := range edges {
+		if edge.Source == "" || edge.Target == "" {
+			continue
+		}
+		key := [6]string{
+			knownCluster(edge.SourceCluster), edge.SourceNamespace, edge.Source,
+			knownCluster(edge.TargetCluster), edge.TargetNamespace, edge.Target,
+		}
+		i, seen := index[key]
+		if !seen {
+			index[key] = len(merged)
+			merged = append(merged, edge)
+			maxResponseTime = append(maxResponseTime, edge.ResponseTimeMs)
+			continue
+		}
+		maxResponseTime[i] = max(maxResponseTime[i], edge.ResponseTimeMs)
+		mtls := merged[i].MTLS
+		switch {
+		case mtls == nil:
+			mtls = edge.MTLS
+		case edge.MTLS != nil && !*edge.MTLS:
+			mtls = edge.MTLS
+		}
+		if trafficHealthRank(edge.Health) > trafficHealthRank(merged[i].Health) {
+			merged[i] = edge
+		}
+		merged[i].MTLS = mtls
+	}
+	for i := range merged {
+		if isHealthyStatus(merged[i].Health) {
+			merged[i].ResponseTimeMs = maxResponseTime[i]
+		}
+	}
+	return merged
+}
+
 func problemsFromTrafficEdges(scopeLabel, cluster string, multiCluster bool, latencyThresholdMs int, edges []trafficEdgeInput, errs map[string]string) (trafficProblems, plaintextProblems, promScrapeProblems []Problem) {
 	if errMsg, ok := errs["health"]; ok && strings.TrimSpace(errMsg) != "" {
 		p := newProblemWithSeverity(
@@ -1665,26 +1734,8 @@ func problemsFromTrafficEdges(scopeLabel, cluster string, multiCluster bool, lat
 	}
 
 	latencyEnabled := latencyThresholdMs > 0
-	seenEdge := make(map[[6]string]bool)
-	for _, edge := range edges {
-		if edge.Source == "" || edge.Target == "" {
-			continue
-		}
-		sourceCluster, targetCluster := edge.SourceCluster, edge.TargetCluster
-		if !graph.IsOK(sourceCluster) {
-			sourceCluster = ""
-		}
-		if !graph.IsOK(targetCluster) {
-			targetCluster = ""
-		}
-		edgeKey := [6]string{
-			sourceCluster, edge.SourceNamespace, edge.Source,
-			targetCluster, edge.TargetNamespace, edge.Target,
-		}
-		if seenEdge[edgeKey] {
-			continue
-		}
-		seenEdge[edgeKey] = true
+	for _, edge := range mergeTrafficEdgesByEndpoints(edges) {
+		sourceCluster, targetCluster := knownCluster(edge.SourceCluster), knownCluster(edge.TargetCluster)
 		sourceLabel, targetLabel := edge.Source, edge.Target
 		if edge.SourceNamespace != edge.TargetNamespace && graph.IsOK(edge.SourceNamespace) && graph.IsOK(edge.TargetNamespace) {
 			sourceLabel = edge.SourceNamespace + "/" + sourceLabel
